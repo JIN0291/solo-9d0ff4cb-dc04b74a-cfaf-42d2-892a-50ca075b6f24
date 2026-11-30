@@ -1,8 +1,9 @@
-"""UDP 旁路收发端点：业务接收/转发、镜像接收。
+"""UDP 旁路收发端点：业务接收/聚合转发、镜像接收。
 
-业务端口收到报文后**先**立即转发到落地端（fire-and-forget），**再**做业务
-登记与镜像投递。镜像端口是独立 socket + 线程，只把副本交给抓包中心；两条
-路径互不阻塞，抓包暂停或镜像队列满都不会拖慢业务转发。
+业务端口收到报文后**先**把原始字节交给聚合转发器（fire-and-forget；聚合器
+内部按轮次/上限决定何时真正 ``sendto`` 落地端），**再**做业务登记与镜像
+投递。镜像端口是独立 socket + 线程，只把副本交给抓包中心；两条路径互不
+阻塞，抓包暂停或镜像队列满都不会拖慢业务转发。
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from typing import Any
 
 import socket
 
+from .aggregator import AggregationConfig, PacketAggregator
 from .collector import CaptureHub
 from .protocol import PacketFormatError, parse_packet
 
@@ -84,9 +86,10 @@ def _bind_udp(host: str, port: int) -> socket.socket:
 
 
 class BusinessEndpoint:
-    """业务 UDP 接收 -> 立即转发 -> 登记 + 旁路投递镜像。"""
+    """业务 UDP 接收 -> 聚合转发 -> 登记 + 旁路投递镜像。"""
 
-    def __init__(self, hub: CaptureHub, cfg: EndpointConfig):
+    def __init__(self, hub: CaptureHub, cfg: EndpointConfig,
+                 agg_config: AggregationConfig | None = None):
         self.hub = hub
         self.cfg = cfg
         self.stats = _Stats()
@@ -95,6 +98,18 @@ class BusinessEndpoint:
         self._sock = _bind_udp(cfg.business_host, cfg.business_port)
         self._fwd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._forward_enabled = bool(cfg.forward_host and cfg.forward_port)
+        self.aggregator: PacketAggregator | None = None
+        if self._forward_enabled:
+            # 聚合器只负责「何时发、装几条」；真正的目的地址仍由本端点持有，
+            # 聚合包与原逐条转发走同一个 UDP socket。
+            self.aggregator = PacketAggregator(
+                agg_config or AggregationConfig(), self._forward_datagram)
+
+    def _forward_datagram(self, datagram: bytes) -> None:
+        t0 = time.perf_counter()
+        self._fwd.sendto(datagram, (self.cfg.forward_host,
+                                    self.cfg.forward_port))
+        self.stats.add_forward((time.perf_counter() - t0) * 1e6)
 
     @property
     def port(self) -> int:
@@ -108,6 +123,9 @@ class BusinessEndpoint:
     def stop(self) -> None:
         self._stop.set()
         self._sock.close()
+        if self.aggregator is not None:
+            # 先把桶里剩余原报文全部送出，再关转发 socket。
+            self.aggregator.stop()
         self._fwd.close()
         if self._thread:
             self._thread.join(timeout=1.0)
@@ -132,16 +150,11 @@ class BusinessEndpoint:
                 self.stats.parse_errors += 1
             return
 
-        # 1) 先转发：业务转发不依赖抓包侧、也不等任何队列。
-        if self._forward_enabled:
-            t0 = time.perf_counter()
-            try:
-                self._fwd.sendto(data, (self.cfg.forward_host,
-                                        self.cfg.forward_port))
-                self.stats.add_forward((time.perf_counter() - t0) * 1e6)
-            except OSError:
-                with self.stats._lock:
-                    self.stats.forward_errors += 1
+        # 1) 先转发：原始字节交给聚合器，由它按轮次/上限决定何时真正发出；
+        #    业务登记与抓包侧都不等待聚合发送。
+        if self._forward_enabled and self.aggregator is not None:
+            # data 是完整的 GSB1 原报文，整包入桶、字节不变。
+            self.aggregator.offer(pkt.round_token, data)
 
         # 2) 再登记 + 镜像投递（有界、不阻塞）。
         self.hub.record_business(

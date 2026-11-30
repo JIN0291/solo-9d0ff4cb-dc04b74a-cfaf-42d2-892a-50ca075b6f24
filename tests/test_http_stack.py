@@ -98,6 +98,10 @@ class Stack:
             "FORWARD_PORT": str(self.sink_port),
             "MIRROR_QUEUE_CAPACITY": str(self.capacity),
             "CAPTURE_DELAY_MS": str(self.capture_delay_ms),
+            "AGG_MAX_PACKETS": os.environ.get("AGG_MAX_PACKETS", "16"),
+            "AGG_MAX_PAYLOAD_BYTES":
+                os.environ.get("AGG_MAX_PAYLOAD_BYTES", "1400"),
+            "AGG_MAX_WAIT_MS": os.environ.get("AGG_MAX_WAIT_MS", "20"),
             "AGENT_HTTP": f"http://127.0.0.1:{self.agent_port}",
             "WEB_PORT": str(self.web_port),
         })
@@ -152,6 +156,16 @@ class Stack:
     def sink_received(self) -> int:
         st = self.state() or {}
         return (st.get("agent") or {}).get("sink", {}).get("received", 0)
+
+    def aggregation(self) -> dict:
+        return http_json(f"{self.base}/api/aggregation")
+
+    def set_aggregation(self, **cfg) -> dict:
+        return http_json(f"{self.base}/api/aggregation", cfg)
+
+    def agent_sink(self) -> dict:
+        st = self.state() or {}
+        return (st.get("agent") or {}).get("sink", {})
 
 
 class HttpStackTests(unittest.TestCase):
@@ -232,6 +246,65 @@ class HttpStackTests(unittest.TestCase):
                 self.assertIsNone(by_id[bid]["receipt"])
             for bid in rec["sent_ids"]:
                 self.assertTrue(by_id[bid]["rounds"][0]["caught"])
+
+    def test_aggregation_api_validation_and_runtime_reconfigure(self):
+        with Stack(capacity=64) as st:
+            initial = st.aggregation()
+            self.assertEqual(initial["config"]["max_packets"], 16)
+            self.assertEqual(initial["agg_packets"], 0)
+            # 低于最小 UDP 载荷（装不下最大单条原报文）必须被拒
+            bad = http_json_raw(
+                f"{st.base}/api/aggregation",
+                {"max_payload_bytes": initial["min_payload_bytes"] - 1})
+            self.assertEqual(bad["status"], 400)
+            # 非法条数也拒绝
+            bad2 = http_json_raw(f"{st.base}/api/aggregation",
+                                 {"max_packets": 0})
+            self.assertEqual(bad2["status"], 400)
+            ok = st.set_aggregation(max_packets=5, max_payload_bytes=2000,
+                                    max_wait_ms=500)
+            self.assertEqual(ok["aggregation"]["config"]["max_packets"], 5)
+
+    def test_burst_over_http_aggregates_and_stats_match_sink(self):
+        with Stack(capacity=64) as st:
+            port = 41020
+            st.start_round(port)
+            st.set_aggregation(max_packets=5, max_payload_bytes=4000,
+                               max_wait_ms=500)
+            rec = st.send(count=20, payload_bytes=32, gap_ms=0.0)
+            sent = len(rec["sent_ids"])
+            self.assertTrue(wait_for(lambda: st.sink_received() >= sent))
+            # 20 条 / 每包 5 条 = 4 个聚合包，节省 16 个 UDP 数据报
+            self.assertTrue(wait_for(
+                lambda: st.aggregation()["agg_packets"] == 4))
+            agg = st.aggregation()
+            self.assertEqual(agg["original_packets"], 20)
+            self.assertEqual(agg["saved_udp_packets"], 16)
+            self.assertEqual(agg["send_errors"], 0)
+            sink = st.agent_sink()
+            self.assertEqual(sink["received"], 20)
+            self.assertEqual(sink["aggregate_datagrams"], 4)
+            self.assertEqual(sink["raw_datagrams"], 0)
+            self.assertEqual(sink["parse_errors"], 0)
+            # 状态快照里也带同一份聚合统计
+            self.assertEqual(st.state()["aggregation"]["agg_packets"], 4)
+
+
+def http_json_raw(url: str, payload: dict, timeout: float = 10.0) -> dict:
+    """同 http_json，但保留 HTTP 状态码（用于 4xx 断言）。"""
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            out = json.loads(resp.read())
+            out["status"] = resp.status
+            return out
+    except urllib.error.HTTPError as exc:
+        out = json.loads(exc.read())
+        out["status"] = exc.code
+        return out
 
 
 if __name__ == "__main__":

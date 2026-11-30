@@ -9,6 +9,9 @@ POST /api/pause           暂停/恢复抓包端读包，body: {"paused": bool}
 POST /api/seal            封存当前轮但不自动开新轮
 GET  /api/rounds/<id>     某轮明细（逐编号：业务收到/抓到/漏抓原因）
 GET  /api/lookup?ids=1,2  按报文编号对照业务收包与各轮抓包结果
+GET  /api/aggregation      聚合转发三上限与统计（聚合包数/原报文数/节省包数）
+POST /api/aggregation      调整三上限，body: {"max_packets",
+                          "max_payload_bytes", "max_wait_ms"}，立即生效
 POST /api/samples         让内置 agent 发一批样例，body:
                           {"count", "payload_bytes", "gap_ms", "skip_every",
                            "skip_ids"}
@@ -23,6 +26,8 @@ from typing import Any
 from flask import Flask, jsonify, render_template, request
 
 from .agent import http_get_json, http_post_json
+from .aggregator import (MAX_PAYLOAD_BYTES, MIN_PAYLOAD_BYTES,
+                         AggregationConfig)
 from .business import BusinessEndpoint, EndpointConfig, MirrorEndpoint
 from .collector import CaptureHub
 
@@ -32,6 +37,10 @@ FORWARD_HOST = os.environ.get("FORWARD_HOST", "agent")
 FORWARD_PORT = int(os.environ.get("FORWARD_PORT", "9300"))
 QUEUE_CAPACITY = int(os.environ.get("MIRROR_QUEUE_CAPACITY", "8"))
 CAPTURE_DELAY_MS = float(os.environ.get("CAPTURE_DELAY_MS", "0"))
+# 聚合转发三上限的开机默认值（值班员可在网页上随时调整，立即生效）。
+AGG_MAX_PACKETS = int(os.environ.get("AGG_MAX_PACKETS", "16"))
+AGG_MAX_PAYLOAD_BYTES = int(os.environ.get("AGG_MAX_PAYLOAD_BYTES", "1400"))
+AGG_MAX_WAIT_MS = float(os.environ.get("AGG_MAX_WAIT_MS", "20"))
 AGENT_HTTP = os.environ.get("AGENT_HTTP", "http://agent:8081")
 
 
@@ -44,6 +53,10 @@ def create_console() -> Flask:
     app = Flask(__name__)
     hub = CaptureHub(capacity=QUEUE_CAPACITY,
                      capture_delay_ms=CAPTURE_DELAY_MS)
+    agg_config = AggregationConfig(
+        max_packets=AGG_MAX_PACKETS,
+        max_payload_bytes=AGG_MAX_PAYLOAD_BYTES,
+        max_wait_ms=AGG_MAX_WAIT_MS)
     business = BusinessEndpoint(hub, EndpointConfig(
         business_host="0.0.0.0",
         business_port=BUSINESS_PORT,
@@ -51,7 +64,7 @@ def create_console() -> Flask:
         mirror_port=MIRROR_PORT,
         forward_host=FORWARD_HOST,
         forward_port=FORWARD_PORT,
-    ))
+    ), agg_config=agg_config)
     mirror = MirrorEndpoint(hub, EndpointConfig(
         business_host="0.0.0.0",
         business_port=BUSINESS_PORT,
@@ -69,11 +82,15 @@ def create_console() -> Flask:
 
     @app.get("/")
     def index():
-        return render_template("index.html",
-                               business_port=business.port,
-                               mirror_port=mirror.port,
-                               queue_capacity=QUEUE_CAPACITY,
-                               capture_delay_ms=CAPTURE_DELAY_MS)
+        return render_template(
+            "index.html",
+            business_port=business.port,
+            mirror_port=mirror.port,
+            queue_capacity=QUEUE_CAPACITY,
+            capture_delay_ms=CAPTURE_DELAY_MS,
+            agg_config=business.aggregator.snapshot()["config"],
+            min_payload_bytes=MIN_PAYLOAD_BYTES,
+            max_payload_bytes=MAX_PAYLOAD_BYTES)
 
     @app.get("/api/state")
     def api_state():
@@ -83,7 +100,36 @@ def create_console() -> Flask:
             "business": business.stats.snapshot(),
             "mirror": mirror.snapshot(),
         }
+        if business.aggregator is not None:
+            state["aggregation"] = business.aggregator.snapshot()
         return jsonify(state)
+
+    @app.get("/api/aggregation")
+    def api_aggregation_get():
+        if business.aggregator is None:
+            return jsonify({"error": "业务转发未启用，无聚合器"}), 503
+        return jsonify(business.aggregator.snapshot())
+
+    @app.post("/api/aggregation")
+    def api_aggregation_set():
+        if business.aggregator is None:
+            return jsonify({"error": "业务转发未启用，无聚合器"}), 503
+        body = request.get_json(silent=True) or {}
+        current = business.aggregator.snapshot()["config"]
+        try:
+            cfg = AggregationConfig(
+                max_packets=int(body.get("max_packets",
+                                         current["max_packets"])),
+                max_payload_bytes=int(body.get(
+                    "max_payload_bytes", current["max_payload_bytes"])),
+                max_wait_ms=float(body.get("max_wait_ms",
+                                           current["max_wait_ms"])))
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+        # 先冲掉旧桶，再按新上限聚合；桶内报文不丢、不拆、不改字节。
+        business.aggregator.configure(cfg)
+        return jsonify({"ok": True, "aggregation":
+                        business.aggregator.snapshot()})
 
     @app.post("/api/round/start")
     def api_start_round():

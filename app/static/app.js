@@ -73,6 +73,25 @@ $("pause-btn").addEventListener("click", async () => {
   }
 });
 
+$("agg-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const payload = {
+    max_packets: Number($("agg-max-packets").value),
+    max_payload_bytes: Number($("agg-max-payload").value),
+    max_wait_ms: Number($("agg-max-wait").value),
+  };
+  try {
+    const res = await postJSON("/api/aggregation", payload);
+    const c = res.aggregation.config;
+    $("agg-max-packets").value = c.max_packets;
+    $("agg-max-payload").value = c.max_payload_bytes;
+    $("agg-max-wait").value = c.max_wait_ms;
+    await refresh();
+  } catch (err) {
+    alert("聚合设置失败：" + err.message);
+  }
+});
+
 $("sample-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   if (!state || !state.current_round) {
@@ -265,7 +284,48 @@ async function refresh() {
   badge.className = "badge " + (paused ? "on" : "ok");
 
   renderRounds(s);
+  renderAggregation(s);
   renderConsole(s);
+}
+
+function renderAggregation(s) {
+  const agg = s.aggregation;
+  const box = $("agg-summary");
+  if (!agg) {
+    box.innerHTML = "";
+    return;
+  }
+  // 输入框只在用户未聚焦时同步，避免轮询刷新覆盖正在输入的值。
+  const syncInput = (id, val) => {
+    const el = $(id);
+    if (document.activeElement !== el) el.value = val;
+  };
+  syncInput("agg-max-packets", agg.config.max_packets);
+  syncInput("agg-max-payload", agg.config.max_payload_bytes);
+  syncInput("agg-max-wait", agg.config.max_wait_ms);
+  const savedCls = agg.saved_udp_packets > 0 ? "ok" : "";
+  const reasons = agg.flush_by_reason || {};
+  const reasonText = Object.entries(reasons)
+    .filter(([, v]) => v > 0)
+    .map(([k, v]) => `${k}:${v}`).join(" · ") || "-";
+  const cardData = [
+    ["聚合包数（UDP 数据报）", agg.agg_packets, ""],
+    ["原报文数（已转发）", agg.original_packets, ""],
+    ["节省的 UDP 包数", agg.saved_udp_packets, savedCls],
+    ["桶内待发", agg.buffered_packets, ""],
+    ["发送失败", agg.send_errors, agg.send_errors ? "bad" : ""],
+    ["冲包原因", reasonText, "text"],
+  ];
+  box.innerHTML = "";
+  for (const [k, v, cls] of cardData) {
+    const div = document.createElement("div");
+    div.className = "card";
+    const valueHtml = cls === "text"
+      ? `<div class="v" style="font-size:13px">${v}</div>`
+      : `<div class="v ${cls}">${v}</div>`;
+    div.innerHTML = `<div class="k">${k}</div>${valueHtml}`;
+    box.appendChild(div);
+  }
 }
 
 function renderRounds(s) {
@@ -347,7 +407,13 @@ function renderConsole(s) {
       last_source_port: m.last_source_port,
     });
   $("agent-state").textContent =
-    "内置收发端: " + JSON.stringify(agent);
+    "内置收发端: " + JSON.stringify(agent) +
+    (agent.sink ? "\n落地端聚合包: " + JSON.stringify({
+      aggregate_datagrams: agent.sink.aggregate_datagrams,
+      raw_datagrams: agent.sink.raw_datagrams,
+      original_received: agent.sink.received,
+      parse_errors: agent.sink.parse_errors,
+    }) : "");
 }
 
 refresh();

@@ -34,8 +34,31 @@
     </div>
   </section>
 
+  <section class="panel" id="aggregation-panel">
+    <h2>2. 聚合转发设置（遥测出口）</h2>
+    <form id="agg-form">
+      <label>单包最大原报文数
+        <input id="agg-max-packets" type="number" min="1" max="65535"
+               value="{{ agg_config.max_packets }}" required>
+      </label>
+      <label>最大 UDP 载荷（字节）
+        <input id="agg-max-payload" type="number"
+               min="{{ min_payload_bytes }}" max="{{ max_payload_bytes }}"
+               value="{{ agg_config.max_payload_bytes }}" required
+               title="含 GSB2 聚合头与每条原报文的 2 字节长度前缀；最小 {{ min_payload_bytes }}（须装得下最大单条原报文 1230 字节）">
+      </label>
+      <label>最长等待（ms）
+        <input id="agg-max-wait" type="number" min="1" max="60000"
+               step="0.5" value="{{ agg_config.max_wait_ms }}" required>
+      </label>
+      <button type="submit" class="primary">应用并立即生效</button>
+    </form>
+    <p class="hint">只聚合<strong>同一轮连续到达</strong>的报文，按先后装包；任一上限达到立即发送，等待到期也发送；装不进当前上限的报文先送走旧桶、再另起单包。原报文字节不变，每条只参与一次转发。</p>
+    <div id="agg-summary" class="cards"></div>
+  </section>
+
   <section class="panel">
-    <h2>2. 发一批样例</h2>
+    <h2>3. 发一批样例</h2>
     <form id="sample-form">
       <label>数量 <input id="count" type="number" min="1" max="500" value="40"></label>
       <label>载荷字节 <input id="payload-bytes" type="number" min="0" max="1000" value="64"></label>
@@ -50,7 +73,7 @@
   </section>
 
   <section class="panel">
-    <h2>3. 按报文编号对照</h2>
+    <h2>4. 按报文编号对照</h2>
     <form id="lookup-form">
       <label>编号（逗号/空格分隔）<input id="lookup-ids" placeholder="例如 1,2,3,7-10"></label>
       <button type="submit">对照</button>
